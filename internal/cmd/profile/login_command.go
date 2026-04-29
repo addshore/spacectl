@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"os/exec"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -20,6 +22,9 @@ import (
 	"github.com/spacelift-io/spacectl/client"
 	"github.com/spacelift-io/spacectl/client/session"
 )
+
+var openBrowserURL = browser.OpenURL
+var launchBrowserProcess = startBrowserProcess
 
 func loginCommand() *cli.Command {
 	return &cli.Command{
@@ -193,11 +198,13 @@ func loginUsingWebBrowser(ctx context.Context, _ *cli.Command, creds *session.St
 	fmt.Printf("Waiting for login responses at %s:%d\n", handler.Host, handler.Port)
 	fmt.Printf("\nOpening browser to %s\n\n", handler.AuthenticationURL)
 
-	// Attempt to automatically open the URL in the user's browser
+	var closeBrowserProcess func()
+
+	// Attempt to automatically open the URL in the user's browser without blocking
 	if noBrowser {
 		fmt.Printf("Please open the following URL in your browser to complete login:\n%s\n\n", handler.AuthenticationURL)
-	} else if err := browser.OpenURL(handler.AuthenticationURL); err != nil {
-		fmt.Printf("Failed to open the browser: %s\nPlease open the URL manually\n\n", err.Error())
+	} else {
+		closeBrowserProcess = openAuthenticationURL(handler.AuthenticationURL)
 	}
 
 	fmt.Println("Waiting for login...")
@@ -211,6 +218,10 @@ func loginUsingWebBrowser(ctx context.Context, _ *cli.Command, creds *session.St
 		return err
 	}
 
+	if closeBrowserProcess != nil {
+		closeBrowserProcess()
+	}
+
 	// Save the shiny new token
 	if err := persistAccessCredentials(creds); err != nil {
 		return err
@@ -219,6 +230,76 @@ func loginUsingWebBrowser(ctx context.Context, _ *cli.Command, creds *session.St
 	fmt.Println("Done!")
 
 	return nil
+}
+
+func openAuthenticationURL(authenticationURL string) func() {
+	cmd, err := launchBrowserProcess(authenticationURL)
+	if err != nil {
+		go func() {
+			if err := openBrowserURL(authenticationURL); err != nil {
+				fmt.Printf("Failed to open the browser: %s\nPlease open the URL manually\n\n", err.Error())
+			}
+		}()
+
+		return nil
+	}
+
+	exited := make(chan struct{})
+
+	go func() {
+		if err := cmd.Wait(); err != nil {
+			_ = err
+		}
+
+		close(exited)
+	}()
+
+	return func() {
+		if cmd.Process == nil {
+			return
+		}
+
+		if cmd.ProcessState != nil && cmd.ProcessState.Exited() {
+			return
+		}
+
+		if err := cmd.Process.Kill(); err != nil {
+			_ = err
+		}
+
+		select {
+		case <-exited:
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+func startBrowserProcess(authenticationURL string) (*exec.Cmd, error) {
+	var cmd *exec.Cmd
+
+	if (os.Getenv("WSL_INTEROP") != "" || os.Getenv("WSL_DISTRO_NAME") != "") && hasCommand("wslview") {
+		cmd = exec.Command("wslview", authenticationURL)
+	} else {
+		switch runtime.GOOS {
+		case "darwin":
+			cmd = exec.Command("open", authenticationURL)
+		case "windows":
+			cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", authenticationURL)
+		default:
+			cmd = exec.Command("xdg-open", authenticationURL)
+		}
+	}
+
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+
+	return cmd, nil
+}
+
+func hasCommand(name string) bool {
+	_, err := exec.LookPath(name)
+	return err == nil
 }
 
 func persistAccessCredentials(creds *session.StoredCredentials) error {
